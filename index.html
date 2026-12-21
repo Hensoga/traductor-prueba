@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Traductor en vivo a español</title>
+<meta name="robots" content="noindex">
+<style>
+:root{--bg:#0e1116;--card:#171c24;--ink:#eef2f7;--mut:#8a94a6;--ok:#2fbf71;--bad:#e5484d;--acc:#4c8dff}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+body{padding:max(14px,env(safe-area-inset-top)) 14px max(14px,env(safe-area-inset-bottom));max-width:560px;margin:0 auto}
+h1{font-size:18px;margin:4px 0 12px;font-weight:600}
+.card{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:13px;color:var(--mut);margin:8px 0 4px}
+input[type=password],input[type=text],select{width:100%;padding:12px;border-radius:10px;border:1px solid #2a3240;background:#0e1116;color:var(--ink);font-size:16px}
+.row{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:15px}
+.row input[type=checkbox]{width:22px;height:22px}
+#go{width:100%;height:110px;border:0;border-radius:22px;font-size:26px;font-weight:700;color:#fff;background:var(--ok)}
+#go.on{background:var(--bad)}
+#go:disabled{opacity:.5}
+#status{text-align:center;color:var(--mut);margin:8px 0 2px;font-size:14px;min-height:20px}
+#meter{height:8px;border-radius:4px;background:#222a36;overflow:hidden;margin:8px 0}
+#bar{height:100%;width:0;background:var(--acc);transition:width .08s}
+.lbl{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+#tr{font-size:22px;line-height:1.35;min-height:70px;margin-top:4px}
+#tr .nf{color:var(--mut)}
+#orig{font-size:15px;color:var(--mut);margin-top:6px;min-height:40px}
+.small{font-size:12px;color:var(--mut);line-height:1.4}
+#err{color:var(--bad);font-size:14px;margin-top:6px;white-space:pre-wrap}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<h1>Traductor en vivo a español</h1>
+
+<div class="card">
+  <button id="go">ACTIVAR</button>
+  <div id="status">Listo. Pega tu clave y toca ACTIVAR.</div>
+  <div id="meter"><div id="bar"></div></div>
+  <div class="small" id="cost">Tiempo activo 00:00 · costo estimado $0.00</div>
+  <div id="err"></div>
+</div>
+
+<div class="card">
+  <div class="lbl">Traducción</div>
+  <div id="tr"></div>
+  <div class="lbl" style="margin-top:10px">Idioma detectado · lo que escucha</div>
+  <div id="orig"></div>
+</div>
+
+<div class="card">
+  <label for="key">Clave de Soniox (se guarda solo en este teléfono)</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Pega aquí tu clave">
+  <label for="mic">Micrófono</label>
+  <select id="mic"><option value="">Predeterminado del teléfono</option></select>
+  <div class="row"><input id="speak" type="checkbox" checked><label for="speak" style="margin:0;color:var(--ink)">Hablar la traducción en voz</label></div>
+  <div class="row"><input id="muteWhile" type="checkbox" checked><label for="muteWhile" style="margin:0;color:var(--ink)">Pausar micrófono mientras habla (usar si no hay audífonos)</label></div>
+  <div class="row"><input id="showtxt" type="checkbox" checked><label for="showtxt" style="margin:0;color:var(--ink)">Mostrar texto</label></div>
+  <label for="rate">Velocidad de la voz</label>
+  <input id="rate" type="range" min="0.8" max="1.6" step="0.05" value="1.1" style="width:100%">
+  <div class="small" style="margin-top:10px">Prototipo de prueba. Mantén esta pantalla abierta: si la pantalla se bloquea o cambias de app, el navegador puede cortar el micrófono. Costo estimado a razón de $0.18 por hora de audio.</div>
+</div>
+
+<script>
+"use strict";
+var WS_URL="wss://stt-rt.soniox.com/transcribe-websocket";
+var MODEL="stt-rt-v6";
+var COST_PER_HOUR=0.18;
+var $=function(id){return document.getElementById(id)};
+var ui={go:$("go"),status:$("status"),bar:$("bar"),cost:$("cost"),err:$("err"),tr:$("tr"),orig:$("orig"),key:$("key"),mic:$("mic"),speak:$("speak"),muteWhile:$("muteWhile"),showtxt:$("showtxt"),rate:$("rate")};
+
+var S={active:false,ws:null,ctx:null,stream:null,node:null,wake:null,startedAt:0,timer:null,ping:null,flushTimer:null,
+  finalTr:"",finalOrig:"",pending:"",speaking:0,backlog:0,lang:"",voice:null,closing:false,reconnects:0};
+
+function save(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+function load(k){try{return localStorage.getItem(k)||""}catch(e){return ""}}
+function setStatus(t){ui.status.textContent=t}
+function setErr(t){ui.err.textContent=t||""}
+
+// ---------- ajustes guardados ----------
+ui.key.value=load("sx_key");
+["speak","muteWhile","showtxt"].forEach(function(id){var v=load("sx_"+id);if(v!=="")ui[id].checked=(v==="1");ui[id].addEventListener("change",function(){save("sx_"+id,ui[id].checked?"1":"0");if(id==="showtxt")render()})});
+var r=load("sx_rate");if(r)ui.rate.value=r;
+ui.rate.addEventListener("input",function(){save("sx_rate",ui.rate.value)});
+ui.key.addEventListener("change",function(){save("sx_key",ui.key.value.trim())});
+
+// ---------- micrófonos ----------
+async function listMics(){
+  try{
+    var d=await navigator.mediaDevices.enumerateDevices();
+    var cur=ui.mic.value, saved=load("sx_mic");
+    ui.mic.innerHTML='<option value="">Predeterminado del teléfono</option>';
+    d.filter(function(x){return x.kind==="audioinput"}).forEach(function(x,i){
+      var o=document.createElement("option");o.value=x.deviceId;o.textContent=x.label||("Micrófono "+(i+1));ui.mic.appendChild(o)});
+    ui.mic.value=cur||saved||"";
+  }catch(e){}
+}
+ui.mic.addEventListener("change",function(){save("sx_mic",ui.mic.value)});
+if(navigator.mediaDevices&&navigator.mediaDevices.enumerateDevices)listMics();
+
+// ---------- voz ----------
+function pickVoice(){
+  var vs=speechSynthesis.getVoices().filter(function(v){return /^es/i.test(v.lang)});
+  if(!vs.length)return null;
+  var pref=["es-US","es-MX","es-419","es-ES"];
+  for(var i=0;i<pref.length;i++){var f=vs.find(function(v){return v.lang.replace("_","-")===pref[i]});if(f)return f}
+  return vs[0];
+}
+if("speechSynthesis" in window){speechSynthesis.onvoiceschanged=function(){S.voice=pickVoice()};S.voice=pickVoice()}
+function say(text){
+  text=text.trim();
+  if(!text||!ui.speak.checked||!("speechSynthesis" in window))return;
+  var u=new SpeechSynthesisUtterance(text);
+  u.lang=(S.voice&&S.voice.lang)||"es-US";if(S.voice)u.voice=S.voice;
+  var base=parseFloat(ui.rate.value)||1.1;
+  u.rate=Math.min(1.7,base+0.1*Math.min(S.backlog,4));
+  S.backlog++;
+  u.onstart=function(){S.speaking++};
+  u.onend=u.onerror=function(){S.speaking=Math.max(0,S.speaking-1);S.backlog=Math.max(0,S.backlog-1)};
+  speechSynthesis.speak(u);
+}
+function unlockVoice(){
+  if(!("speechSynthesis" in window))return;
+  var u=new SpeechSynthesisUtterance(" ");u.volume=0;speechSynthesis.speak(u);
+}
+function flushPending(all){
+  var p=S.pending;if(!p)return;
+  var cut=-1,m,re=/[.!?;:,]["')\]]*(\s|$)/g;
+  while((m=re.exec(p)))cut=m.index+m[0].length;
+  var out="";
+  if(all){out=p;S.pending=""}
+  else if(cut>0){out=p.slice(0,cut);S.pending=p.slice(cut)}
+  else if(p.length>70&&/\s$/.test(p)){out=p;S.pending=""}
+  if(out)say(out);
+}
+
+// ---------- pantalla ----------
+function langName(c){
+  if(!c)return "";
+  try{return new Intl.DisplayNames(["es"],{type:"language"}).of(c)}catch(e){return c}
+}
+var nfTr="",nfOrig="";
+function render(){
+  if(!ui.showtxt.checked){ui.tr.textContent="";ui.orig.textContent="";return}
+  var f=S.finalTr.slice(-500);
+  ui.tr.innerHTML="";
+  ui.tr.appendChild(document.createTextNode(f));
+  var s=document.createElement("span");s.className="nf";s.textContent=nfTr;ui.tr.appendChild(s);
+  var o=(S.finalOrig+nfOrig).slice(-300);
+  ui.orig.textContent=(S.lang?"["+langName(S.lang)+"] ":"")+o;
+}
+function tick(){
+  var sec=Math.floor((Date.now()-S.startedAt)/1000);
+  var mm=String(Math.floor(sec/60)).padStart(2,"0"),ss=String(sec%60).padStart(2,"0");
+  ui.cost.textContent="Tiempo activo "+mm+":"+ss+" · costo estimado $"+(sec/3600*COST_PER_HOUR).toFixed(3);
+}
+
+// ---------- audio ----------
+var WORKLET="class P extends AudioWorkletProcessor{constructor(){super();this.ratio=sampleRate/16000;this.pos=0;this.out=new Int16Array(1600);this.n=0;this.acc=0;this.cnt=0}process(inp){var ch=inp[0]&&inp[0][0];if(!ch)return true;for(var i=0;i<ch.length;i++){this.acc+=ch[i];this.cnt++;this.pos+=1;if(this.pos>=this.ratio){this.pos-=this.ratio;var v=this.acc/this.cnt;v=Math.max(-1,Math.min(1,v));this.out[this.n++]=v<0?v*32768:v*32767;this.acc=0;this.cnt=0;if(this.n===1600){this.port.postMessage(this.out.slice().buffer);this.n=0}}}return true}}registerProcessor('pcm16',P);";
+
+async function startAudio(){
+  var c={echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1};
+  if(ui.mic.value)c.deviceId={exact:ui.mic.value};
+  S.stream=await navigator.mediaDevices.getUserMedia({audio:c});
+  listMics();
+  var AC=window.AudioContext||window.webkitAudioContext;
+  S.ctx=new AC();
+  if(S.ctx.state==="suspended")await S.ctx.resume();
+  var url=URL.createObjectURL(new Blob([WORKLET],{type:"application/javascript"}));
+  await S.ctx.audioWorklet.addModule(url);
+  var src=S.ctx.createMediaStreamSource(S.stream);
+  S.node=new AudioWorkletNode(S.ctx,"pcm16");
+  S.node.port.onmessage=function(e){
+    var buf=e.data,i16=new Int16Array(buf),peak=0;
+    for(var i=0;i<i16.length;i+=8){var a=Math.abs(i16[i]);if(a>peak)peak=a}
+    ui.bar.style.width=Math.min(100,peak/327.68*2.2)+"%";
+    if(S.ws&&S.ws.readyState===1){
+      if(ui.muteWhile.checked&&S.speaking>0)S.ws.send(new Int16Array(i16.length).buffer);
+      else S.ws.send(buf);
+    }
+  };
+  var mute=S.ctx.createGain();mute.gain.value=0;
+  src.connect(S.node);S.node.connect(mute);mute.connect(S.ctx.destination);
+}
+
+// ---------- conexión ----------
+function openSocket(){
+  return new Promise(function(resolve,reject){
+    var ws=new WebSocket(WS_URL);ws.binaryType="arraybuffer";S.ws=ws;var opened=false;
+    ws.onopen=function(){
+      opened=true;
+      ws.send(JSON.stringify({
+        api_key:ui.key.value.trim(),model:MODEL,
+        audio_format:"s16le",sample_rate:16000,num_channels:1,
+        enable_language_identification:true,enable_endpoint_detection:true,
+        translation:{type:"one_way",target_language:"es"}
+      }));
+      S.ping=setInterval(function(){if(ws.readyState===1)ws.send(JSON.stringify({type:"ping",id:Date.now()%100000}))},20000);
+      resolve();
+    };
+    ws.onmessage=function(e){if(typeof e.data==="string")onMsg(JSON.parse(e.data))};
+    ws.onerror=function(){if(!opened)reject(new Error("No se pudo conectar con Soniox."))};
+    ws.onclose=function(){
+      clearInterval(S.ping);
+      if(S.active&&!S.closing){
+        if(S.reconnects<3){S.reconnects++;setStatus("Reconectando…");openSocket().then(function(){setStatus("Escuchando…")}).catch(function(){stop("Se perdió la conexión.")})}
+        else stop("Se perdió la conexión.");
+      }
+    };
+  });
+}
+function onMsg(m){
+  if(m.error_code){
+    var t=m.error_code+" "+(m.error_type||"")+": "+(m.error_message||"");
+    if(m.error_code===401||m.error_code===403)t+="\nRevisa que la clave esté bien pegada y tenga saldo.";
+    S.closing=true;stop(t);return;
+  }
+  if(m.type==="pong")return;
+  nfTr="";nfOrig="";
+  var toks=m.tokens||[];
+  for(var i=0;i<toks.length;i++){
+    var t=toks[i],txt=t.text||"";
+    if(txt==="<end>"){flushPending(true);continue}
+    if(txt==="<fin>")continue;
+    if(t.language&&t.translation_status!=="translation")S.lang=t.language;
+    if(t.translation_status==="translation"){
+      if(t.is_final){S.finalTr+=txt;S.pending+=txt}else nfTr+=txt;
+    }else{
+      if(t.is_final)S.finalOrig+=txt;else nfOrig+=txt;
+    }
+  }
+  flushPending(false);
+  clearTimeout(S.flushTimer);
+  if(S.pending)S.flushTimer=setTimeout(function(){flushPending(true)},1600);
+  render();
+}
+
+// ---------- activar / desactivar ----------
+async function start(){
+  setErr("");
+  if(!ui.key.value.trim()){setErr("Falta la clave de Soniox. Pégala abajo.");return}
+  if(!navigator.mediaDevices||!window.AudioWorkletNode){setErr("Este navegador no sirve para el micrófono en vivo. Usa Chrome en Android o Safari actualizado en iPhone.");return}
+  save("sx_key",ui.key.value.trim());
+  ui.go.disabled=true;setStatus("Conectando…");
+  S.finalTr="";S.finalOrig="";S.pending="";S.lang="";nfTr="";nfOrig="";S.closing=false;S.reconnects=0;render();
+  try{
+    unlockVoice();
+    await startAudio();
+    await openSocket();
+    S.active=true;S.startedAt=Date.now();S.timer=setInterval(tick,1000);tick();
+    ui.go.textContent="DESACTIVAR";ui.go.classList.add("on");setStatus("Escuchando… habla o deja que hablen.");
+    try{if(navigator.wakeLock)S.wake=await navigator.wakeLock.request("screen")}catch(e){}
+  }catch(e){
+    var msg=(e&&e.name==="NotAllowedError")?"El navegador no tiene permiso para usar el micrófono. Actívalo en los ajustes del sitio.":(e&&e.message)||String(e);
+    stop(msg);
+  }
+  ui.go.disabled=false;
+}
+function stop(reason){
+  S.closing=true;S.active=false;
+  clearInterval(S.timer);clearInterval(S.ping);clearTimeout(S.flushTimer);
+  try{if(S.ws&&S.ws.readyState===1)S.ws.send("")}catch(e){}
+  var ws=S.ws;setTimeout(function(){try{ws&&ws.close()}catch(e){}},1500);
+  try{S.node&&S.node.disconnect()}catch(e){}
+  try{S.stream&&S.stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+  try{S.ctx&&S.ctx.close()}catch(e){}
+  try{S.wake&&S.wake.release()}catch(e){}
+  try{speechSynthesis.cancel()}catch(e){}
+  S.speaking=0;S.backlog=0;ui.bar.style.width="0";
+  ui.go.textContent="ACTIVAR";ui.go.classList.remove("on");ui.go.disabled=false;
+  setStatus(reason?"Detenido.":"Desactivado. Toca ACTIVAR cuando lo necesites.");
+  if(reason)setErr(reason);
+}
+ui.go.addEventListener("click",function(){S.active?stop():start()});
+document.addEventListener("visibilitychange",function(){
+  if(document.hidden&&S.active)setStatus("Pantalla en segundo plano: puede dejar de escuchar.");
+  else if(S.active)setStatus("Escuchando…");
+});
+</script>
+</body>
+</html>
